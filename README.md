@@ -2,20 +2,6 @@
 
 A fast, concurrent CLI tool for checking HTML links on websites. It validates both internal and external links, checks anchor references, and reports broken links.
 
-## Features
-
-- 🚀 **Concurrent link checking** with configurable worker pool
-- 🔍 **Smart link classification**: Distinguishes between internal and external links based on domain and path
-- ⚓ **Anchor validation**: Verifies that anchor links (`#section`) point to existing elements
-- 🎯 **Focused crawling**: Stay within a specific subfolder/path on a domain
-- 📊 **Progress tracking**: Verbose mode shows real-time checking progress
-- ⏱️ **Configurable timeouts**: Adjust timeout for slow or fast networks
-- 🛡️ **Resilient checking**: Automatic fallback from HEAD to GET requests for sites that block HEAD
-- 🚫 **Template literal filtering**: Ignores JavaScript template literals and invalid URLs
-- 🔒 **Binary file protection**: Detects and skips binary files when HEAD requests fail
-- 🎭 **Browser impersonation**: Uses browser-like headers to avoid bot detection
-- 📏 **Size limits**: Prevents downloading HTML pages larger than 1MB
-
 ## Installation
 
 ### Prerequisites
@@ -49,11 +35,12 @@ link-tracker https://example.com/docs
 ```
 Flags:
   -h, --help                    Show help
-  -v, --verbose                 Enable verbose output (shows progress)
+  -v, --verbose                 Enable verbose output (disables progress bar)
   -w, --workers int             Number of concurrent workers (default 10)
   -t, --timeout int             Request timeout in seconds (default 5)
       --max-links int           Maximum number of links to check (default 1000)
       --no-external             Ignore external links
+      --no-progress             Disable progress bar
       --exclude string          Exclude links starting with this string (can be used multiple times)
       --binary-check string     How to handle binary files when HEAD fails: 'skip' or 'error' (default 'skip')
       --double-check            Use GET for links that fail HEAD with 4xx errors (reduces false positives)
@@ -68,11 +55,11 @@ link-tracker https://docs.example.com/api/v2
 ```
 This will check all links within `/api/v2` path, treating links outside this path as external.
 
-#### Verbose mode with progress tracking
+#### Verbose mode (detailed output, no progress bar)
 ```bash
 link-tracker https://example.com/blog -v
 ```
-Shows real-time progress: `[current/max] Checking: URL`
+Shows real-time details: `[current/max] Checking: URL`
 
 #### Fast checking with more workers
 ```bash
@@ -110,9 +97,18 @@ link-tracker https://large-site.com --max-links 10000 -w 20
 ```
 Increases the limit to check up to 10,000 links with 20 concurrent workers.
 
+#### Save results without progress bar interfering
+```bash
+# Progress bar auto-disables when redirecting
+link-tracker https://example.com > results.txt
+
+# Or explicitly disable it
+link-tracker https://example.com --no-progress
+```
+
 #### Combined options
 ```bash
-link-tracker https://example.com/docs -v -w 15 -t 10 --max-links 5000 --no-external --double-check --markdown
+link-tracker https://example.com/docs -w 15 -t 10 --max-links 5000 --no-external --double-check --markdown
 ```
 
 ## How it works
@@ -154,13 +150,7 @@ For example, when checking `https://example.com/docs/api`:
 
 ### Output
 
-The tool reports:
-
-- **Errors** (❌): Broken links with HTTP status codes or connection errors
-- **Warnings** (⚠️): Missing anchor references
-- **Summary**: Total number of links checked
-
-#### Standard output:
+#### Standard output (after completion):
 ```
 === Link Check Results ===
 Checked 237 links
@@ -174,6 +164,7 @@ Checked 237 links
 ```
 
 #### Markdown output (with `--markdown` flag):
+
 ```markdown
 # Link Check Results
 
@@ -233,7 +224,7 @@ link-tracker https://my-site.com --max-links 50000 -w 20
 
 MIT License
 
-Copyright (c) 2024
+Copyright (c) 2025 Maksim Kozhukh
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -252,11 +243,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-## Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
-
-## Author
-
-Created with ❤️ by the community

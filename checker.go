@@ -6,12 +6,16 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/schollz/progressbar/v3"
+	"golang.org/x/term"
 )
 
 type LinkType int
@@ -43,19 +47,21 @@ type LinkChecker struct {
 	noExternal  bool
 	doubleCheck bool
 	markdown    bool
+	noProgress  bool
 	maxLinks    int
 	exclude     []string
 	binaryCheck string
 
-	visited     map[string]bool
+	queued      map[string]bool // Track links already added to channel
 	pageCache   map[string]*PageInfo
 	brokenLinks []BrokenLink
 	warnings    []Warning
 	linkCount   int32 // Use atomic counter
 
-	mu       sync.Mutex
-	linkChan chan Link
-	client   *http.Client
+	mu          sync.Mutex
+	linkChan    chan Link
+	client      *http.Client
+	progressBar *progressbar.ProgressBar
 }
 
 type BrokenLink struct {
@@ -70,7 +76,7 @@ type Warning struct {
 	Message string
 }
 
-func NewLinkChecker(startURL string, workers int, verbose bool, noExternal bool, timeout int, maxLinks int, exclude []string, binaryCheck string, doubleCheck bool, markdown bool) *LinkChecker {
+func NewLinkChecker(startURL string, workers int, verbose bool, noExternal bool, timeout int, maxLinks int, exclude []string, binaryCheck string, doubleCheck bool, markdown bool, noProgress bool) *LinkChecker {
 	if !strings.HasPrefix(startURL, "http://") && !strings.HasPrefix(startURL, "https://") {
 		startURL = "https://" + startURL
 	}
@@ -96,7 +102,8 @@ func NewLinkChecker(startURL string, workers int, verbose bool, noExternal bool,
 		binaryCheck: binaryCheck,
 		doubleCheck: doubleCheck,
 		markdown:    markdown,
-		visited:     make(map[string]bool),
+		noProgress:  noProgress,
+		queued:      make(map[string]bool),
 		pageCache:   make(map[string]*PageInfo),
 		brokenLinks: []BrokenLink{},
 		warnings:    []Warning{},
@@ -110,6 +117,27 @@ func NewLinkChecker(startURL string, workers int, verbose bool, noExternal bool,
 func (lc *LinkChecker) Run() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
+
+	// Initialize progress bar if appropriate
+	// Show progress if: not verbose mode AND not --no-progress AND output is to terminal
+	isTerminal := term.IsTerminal(int(os.Stdout.Fd()))
+	if !lc.verbose && !lc.noProgress && isTerminal {
+		lc.progressBar = progressbar.NewOptions(
+			10,
+			progressbar.OptionEnableColorCodes(true),
+			progressbar.OptionShowCount(),
+			progressbar.OptionSetWidth(40),
+			progressbar.OptionSetDescription("Checking links..."),
+			progressbar.OptionSetTheme(progressbar.Theme{
+				Saucer:        "=",
+				SaucerHead:    ">",
+				SaucerPadding: " ",
+				BarStart:      "[",
+				BarEnd:        "]",
+			}),
+			progressbar.OptionClearOnFinish(),
+		)
+	}
 
 	var wg sync.WaitGroup
 
@@ -174,6 +202,12 @@ func (lc *LinkChecker) Run() error {
 	// Wait for workers to finish
 	wg.Wait()
 
+	// Clear progress bar if it exists
+	if lc.progressBar != nil {
+		lc.progressBar.Finish()
+		lc.progressBar.Clear()
+	}
+
 	lc.printResults()
 
 	return nil
@@ -195,23 +229,33 @@ func (lc *LinkChecker) worker(ctx context.Context) {
 
 func (lc *LinkChecker) processLink(ctx context.Context, link Link) {
 	// Check if already visited
-	lc.mu.Lock()
-	if lc.visited[link.URL] {
-		lc.mu.Unlock()
-		return
-	}
 	if atomic.LoadInt32(&lc.linkCount) >= int32(lc.maxLinks) {
-		lc.mu.Unlock()
 		return
 	}
-	lc.visited[link.URL] = true
-	lc.mu.Unlock()
-
 	atomic.AddInt32(&lc.linkCount, 1)
 
 	if lc.verbose {
 		count := atomic.LoadInt32(&lc.linkCount)
 		fmt.Printf("[%d/%d] Checking: %s\n", count, lc.maxLinks, link.URL)
+	}
+
+	// Update progress bar if it exists
+	if lc.progressBar != nil {
+		processed := atomic.LoadInt32(&lc.linkCount)
+		queued := len(lc.linkChan)
+		total := int(processed) + queued
+
+		// Update max if we discovered more links
+		if total > lc.progressBar.GetMax() {
+			lc.progressBar.ChangeMax(total)
+		}
+
+		// Update current progress
+		lc.progressBar.Set(int(processed))
+
+		// Update description with queue info
+		desc := fmt.Sprintf("Checking links (%d in queue)", queued)
+		lc.progressBar.Describe(desc)
 	}
 
 	if link.IsAnchor {
@@ -416,46 +460,57 @@ func (lc *LinkChecker) fetchAndParseHTML(ctx context.Context, link Link) {
 				continue
 			}
 
-			// Non-blocking send
-			select {
-			case lc.linkChan <- Link{
-				URL:     baseURL,
-				Type:    linkType,
-				FoundOn: link.URL,
-			}:
-			default:
-				// Channel full, skip this link
-			}
-
+			lc.sendLink(baseURL, linkType, link.URL, false)
 			if linkType == Internal && anchor != "" {
-				select {
-				case lc.linkChan <- Link{
-					URL:      absoluteURL,
-					Type:     Internal,
-					FoundOn:  link.URL,
-					IsAnchor: true,
-				}:
-				default:
-					// Channel full, skip this link
-				}
+				lc.sendLink(absoluteURL, Internal, link.URL, true)
 			}
 		} else {
-			// Non-blocking send
-			select {
-			case lc.linkChan <- Link{
-				URL:     absoluteURL,
-				Type:    linkType,
-				FoundOn: link.URL,
-			}:
-			default:
-				// Channel full, skip this link
-			}
+			lc.sendLink(absoluteURL, linkType, link.URL, false)
 		}
 	}
 
 	lc.mu.Lock()
 	lc.pageCache[link.URL] = pageInfo
 	lc.mu.Unlock()
+}
+
+func (lc *LinkChecker) sendLink(absoluteURL string, linkType LinkType, foundOn string, isAnchor bool) {
+	// Check if already visited or queued to avoid duplicates
+	lc.mu.Lock()
+	if lc.queued[absoluteURL] {
+		lc.mu.Unlock()
+		return
+	}
+	// Mark as queued before releasing lock
+	lc.queued[absoluteURL] = true
+	lc.mu.Unlock()
+
+	// Non-blocking send
+	select {
+	case lc.linkChan <- Link{
+		URL:      absoluteURL,
+		Type:     linkType,
+		FoundOn:  foundOn,
+		IsAnchor: isAnchor,
+	}:
+		if !isAnchor {
+			// Update progress bar max if we added a link
+			if lc.progressBar != nil {
+				processed := atomic.LoadInt32(&lc.linkCount)
+				queued := len(lc.linkChan)
+				total := int(processed) + queued
+				if total > lc.progressBar.GetMax() {
+					lc.progressBar.ChangeMax(total)
+				}
+			}
+		}
+	default:
+		// Channel full, remove from queued since we're not actually processing it
+		fmt.Println("Channel full, restart  from queued:", absoluteURL)
+		lc.mu.Lock()
+		delete(lc.queued, absoluteURL)
+		lc.mu.Unlock()
+	}
 }
 
 func (lc *LinkChecker) extractLinks(html string) []string {
