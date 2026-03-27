@@ -48,15 +48,20 @@ type LinkChecker struct {
 	doubleCheck bool
 	markdown    bool
 	noProgress  bool
+	noAnchors   bool
 	maxLinks    int
 	exclude     []string
 	binaryCheck string
 
-	queued      map[string]bool // Track links already added to channel
-	pageCache   map[string]*PageInfo
-	brokenLinks []BrokenLink
-	warnings    []Warning
-	linkCount   int32 // Use atomic counter
+	queued        map[string]bool // Track links already added to channel
+	pageCache     map[string]*PageInfo
+	brokenLinks   []BrokenLink
+	warnings      []Warning
+	redirectLinks []RedirectInfo
+	trailingSlashDups []TrailingSlashDup
+	doubleSlashURLs   []string
+	trackRedirects bool
+	linkCount     int32 // Use atomic counter
 
 	mu          sync.Mutex
 	linkChan    chan Link
@@ -76,7 +81,20 @@ type Warning struct {
 	Message string
 }
 
-func NewLinkChecker(startURL string, workers int, verbose bool, noExternal bool, timeout int, maxLinks int, exclude []string, binaryCheck string, doubleCheck bool, markdown bool, noProgress bool) *LinkChecker {
+type TrailingSlashDup struct {
+	WithSlash    string
+	WithoutSlash string
+}
+
+type RedirectInfo struct {
+	From       string // page where the link was found
+	URL        string // original URL
+	FinalURL   string // URL after all redirects
+	StatusCode int    // redirect status code (301, 302, etc.)
+	Chain      []string // full redirect chain
+}
+
+func NewLinkChecker(startURL string, workers int, verbose bool, noExternal bool, timeout int, maxLinks int, exclude []string, binaryCheck string, doubleCheck bool, markdown bool, noProgress bool, trackRedirects bool, basePathOverride string, noAnchors bool) *LinkChecker {
 	if !strings.HasPrefix(startURL, "http://") && !strings.HasPrefix(startURL, "https://") {
 		startURL = "https://" + startURL
 	}
@@ -84,34 +102,107 @@ func NewLinkChecker(startURL string, workers int, verbose bool, noExternal bool,
 	u, _ := url.Parse(startURL)
 
 	basePath := u.Path
+	if basePathOverride != "" {
+		basePath = basePathOverride
+	}
 	if basePath == "" || basePath == "/" {
 		basePath = "/"
 	} else if !strings.HasSuffix(basePath, "/") {
 		basePath = basePath + "/"
 	}
 
-	return &LinkChecker{
-		startURL:    startURL,
-		baseURL:     u,
-		basePath:    basePath,
-		workers:     workers,
-		verbose:     verbose,
-		noExternal:  noExternal,
-		maxLinks:    maxLinks,
-		exclude:     exclude,
-		binaryCheck: binaryCheck,
-		doubleCheck: doubleCheck,
-		markdown:    markdown,
-		noProgress:  noProgress,
-		queued:      make(map[string]bool),
-		pageCache:   make(map[string]*PageInfo),
-		brokenLinks: []BrokenLink{},
-		warnings:    []Warning{},
-		linkChan:    make(chan Link, maxLinks*10), // Buffer size is 10x maxLinks to prevent deadlocks
+	lc := &LinkChecker{
+		startURL:       startURL,
+		baseURL:        u,
+		basePath:       basePath,
+		workers:        workers,
+		verbose:        verbose,
+		noExternal:     noExternal,
+		maxLinks:       maxLinks,
+		exclude:        exclude,
+		binaryCheck:    binaryCheck,
+		doubleCheck:    doubleCheck,
+		markdown:       markdown,
+		noProgress:     noProgress,
+		noAnchors:      noAnchors,
+		trackRedirects: trackRedirects,
+		queued:         make(map[string]bool),
+		pageCache:      make(map[string]*PageInfo),
+		brokenLinks:    []BrokenLink{},
+		warnings:       []Warning{},
+		redirectLinks:  []RedirectInfo{},
+		linkChan:       make(chan Link, maxLinks*10), // Buffer size is 10x maxLinks to prevent deadlocks
 		client: &http.Client{
 			Timeout: time.Duration(timeout) * time.Second,
 		},
 	}
+
+	if trackRedirects {
+		lc.client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			// Return http.ErrUseLastResponse to stop auto-follow so we can record each hop
+			return http.ErrUseLastResponse
+		}
+	}
+
+	return lc
+}
+
+// doRequest performs an HTTP request. When redirect tracking is enabled, it manually
+// follows redirects and records the chain. Otherwise it uses the default client behavior.
+func (lc *LinkChecker) doRequest(req *http.Request, foundOn string) (*http.Response, error) {
+	if !lc.trackRedirects {
+		return lc.client.Do(req)
+	}
+
+	originalURL := req.URL.String()
+	var chain []string
+	firstStatus := 0
+	current := req
+
+	for i := 0; i < 10; i++ {
+		resp, err := lc.client.Do(current)
+		if err != nil {
+			return nil, err
+		}
+
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			chain = append(chain, current.URL.String())
+			if firstStatus == 0 {
+				firstStatus = resp.StatusCode
+			}
+
+			location := resp.Header.Get("Location")
+			if location == "" {
+				return resp, nil
+			}
+			resp.Body.Close()
+
+			nextURL, err := current.URL.Parse(location)
+			if err != nil {
+				return nil, err
+			}
+
+			next, err := http.NewRequestWithContext(current.Context(), current.Method, nextURL.String(), nil)
+			if err != nil {
+				return nil, err
+			}
+			lc.addBrowserHeaders(next, foundOn)
+			current = next
+			continue
+		}
+
+		// Not a redirect — record chain if any redirects happened
+		if len(chain) > 0 {
+			chain = append(chain, current.URL.String())
+			lc.addRedirect(foundOn, originalURL, current.URL.String(), firstStatus, chain)
+		}
+		return resp, nil
+	}
+
+	return nil, fmt.Errorf("too many redirects from %s", originalURL)
 }
 
 func (lc *LinkChecker) Run() error {
@@ -283,7 +374,7 @@ func (lc *LinkChecker) checkExternalLink(ctx context.Context, link Link) {
 	// Add browser headers to avoid 403 errors
 	lc.addBrowserHeaders(req, link.FoundOn)
 
-	resp, err := lc.client.Do(req)
+	resp, err := lc.doRequest(req, link.FoundOn)
 	if err != nil {
 		// If HEAD fails with timeout or connection error, try GET with Range header
 		if strings.Contains(err.Error(), "timeout") || strings.Contains(err.Error(), "connection") {
@@ -330,7 +421,7 @@ func (lc *LinkChecker) tryGetWithRange(ctx context.Context, link Link) (*http.Re
 	// Request only first 1KB to minimize data transfer
 	req.Header.Set("Range", "bytes=0-1023")
 
-	return lc.client.Do(req)
+	return lc.doRequest(req, link.FoundOn)
 }
 
 func (lc *LinkChecker) checkInternalLink(ctx context.Context, link Link) {
@@ -344,7 +435,7 @@ func (lc *LinkChecker) checkInternalLink(ctx context.Context, link Link) {
 	// Add browser headers
 	lc.addBrowserHeaders(req, link.FoundOn)
 
-	resp, err := lc.client.Do(req)
+	resp, err := lc.doRequest(req, link.FoundOn)
 	if err != nil {
 		// If HEAD fails, check if it's likely a binary file
 		if strings.Contains(err.Error(), "timeout") || strings.Contains(err.Error(), "connection") {
@@ -386,7 +477,7 @@ func (lc *LinkChecker) fetchAndParseHTML(ctx context.Context, link Link) {
 	// Add browser headers
 	lc.addBrowserHeaders(req, link.FoundOn)
 
-	resp, err := lc.client.Do(req)
+	resp, err := lc.doRequest(req, link.FoundOn)
 	if err != nil {
 		return
 	}
@@ -461,7 +552,7 @@ func (lc *LinkChecker) fetchAndParseHTML(ctx context.Context, link Link) {
 			}
 
 			lc.sendLink(baseURL, linkType, link.URL, false)
-			if linkType == Internal && anchor != "" {
+			if !lc.noAnchors && linkType == Internal && anchor != "" {
 				lc.sendLink(absoluteURL, Internal, link.URL, true)
 			}
 		} else {
@@ -661,6 +752,19 @@ func (lc *LinkChecker) addBrokenLink(from, to, error string) {
 	})
 }
 
+func (lc *LinkChecker) addRedirect(from, originalURL, finalURL string, statusCode int, chain []string) {
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+
+	lc.redirectLinks = append(lc.redirectLinks, RedirectInfo{
+		From:       from,
+		URL:        originalURL,
+		FinalURL:   finalURL,
+		StatusCode: statusCode,
+		Chain:      chain,
+	})
+}
+
 func (lc *LinkChecker) addWarning(from, to, message string) {
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
@@ -744,7 +848,53 @@ func (lc *LinkChecker) shouldExclude(link string) bool {
 	return false
 }
 
+func (lc *LinkChecker) analyzeURLs() {
+	// Collect all known URLs
+	lc.mu.Lock()
+	allURLs := make(map[string]bool, len(lc.queued))
+	for u := range lc.queued {
+		allURLs[u] = true
+	}
+	lc.mu.Unlock()
+
+	// Check for double slashes in path
+	for u := range allURLs {
+		parsed, err := url.Parse(u)
+		if err != nil {
+			continue
+		}
+		if strings.Contains(parsed.Path, "//") {
+			lc.doubleSlashURLs = append(lc.doubleSlashURLs, u)
+		}
+	}
+
+	// Check for trailing slash duplicates
+	seen := make(map[string]bool)
+	for u := range allURLs {
+		normalized := strings.TrimRight(u, "/")
+		if seen[normalized] {
+			continue
+		}
+		seen[normalized] = true
+
+		withSlash := normalized + "/"
+		_, hasWith := allURLs[withSlash]
+		_, hasWithout := allURLs[normalized]
+		// The root URL always has a trailing slash, skip it
+		if normalized == lc.baseURL.Scheme+"://"+lc.baseURL.Host {
+			continue
+		}
+		if hasWith && hasWithout {
+			lc.trailingSlashDups = append(lc.trailingSlashDups, TrailingSlashDup{
+				WithSlash:    withSlash,
+				WithoutSlash: normalized,
+			})
+		}
+	}
+}
+
 func (lc *LinkChecker) printResults() {
+	lc.analyzeURLs()
 	if lc.markdown {
 		lc.printMarkdownResults()
 	} else {
@@ -772,7 +922,37 @@ func (lc *LinkChecker) printTextResults() {
 		fmt.Println()
 	}
 
-	if len(lc.brokenLinks) == 0 && len(lc.warnings) == 0 {
+	if len(lc.redirectLinks) > 0 {
+		fmt.Println("🔀 Redirects:")
+		for _, r := range lc.redirectLinks {
+			fmt.Printf("  REDIRECT (%d): %s -> %s\n", r.StatusCode, r.URL, r.FinalURL)
+			if len(r.Chain) > 2 {
+				fmt.Printf("    Chain: %s\n", strings.Join(r.Chain, " -> "))
+			}
+			if r.From != "" {
+				fmt.Printf("    Found on: %s\n", r.From)
+			}
+		}
+		fmt.Println()
+	}
+
+	if len(lc.trailingSlashDups) > 0 {
+		fmt.Println("🔗 Trailing Slash Duplicates:")
+		for _, dup := range lc.trailingSlashDups {
+			fmt.Printf("  %s\n  %s\n\n", dup.WithSlash, dup.WithoutSlash)
+		}
+	}
+
+	if len(lc.doubleSlashURLs) > 0 {
+		fmt.Println("⚠️  Double Slash in Path:")
+		for _, u := range lc.doubleSlashURLs {
+			fmt.Printf("  %s\n", u)
+		}
+		fmt.Println()
+	}
+
+	hasIssues := len(lc.brokenLinks) > 0 || len(lc.warnings) > 0 || len(lc.redirectLinks) > 0 || len(lc.trailingSlashDups) > 0 || len(lc.doubleSlashURLs) > 0
+	if !hasIssues {
 		fmt.Println("✅ All links are valid!")
 	}
 }
@@ -814,7 +994,48 @@ func (lc *LinkChecker) printMarkdownResults() {
 		fmt.Println()
 	}
 
-	if len(lc.brokenLinks) == 0 && len(lc.warnings) == 0 {
-		fmt.Println("## ✅ All links are valid!\n")
+	if len(lc.redirectLinks) > 0 {
+		fmt.Println("## 🔀 Redirects")
+		fmt.Println()
+		for _, r := range lc.redirectLinks {
+			sourceLink := r.From
+			if sourceLink == "" {
+				sourceLink = "(root)"
+			} else {
+				sourceLink = fmt.Sprintf("[%s](%s)", r.From, r.From)
+			}
+			fmt.Printf("- **%d**: `%s` → [%s](%s)\n", r.StatusCode, r.URL, r.FinalURL, r.FinalURL)
+			if len(r.Chain) > 2 {
+				fmt.Printf("  - Chain: %s\n", strings.Join(r.Chain, " → "))
+			}
+			if r.From != "" {
+				fmt.Printf("  - Found on: %s\n", sourceLink)
+			}
+		}
+		fmt.Println()
+	}
+
+	if len(lc.trailingSlashDups) > 0 {
+		fmt.Println("## 🔗 Trailing Slash Duplicates")
+		fmt.Println()
+		for _, dup := range lc.trailingSlashDups {
+			fmt.Printf("- `%s` / `%s`\n", dup.WithSlash, dup.WithoutSlash)
+		}
+		fmt.Println()
+	}
+
+	if len(lc.doubleSlashURLs) > 0 {
+		fmt.Println("## ⚠️ Double Slash in Path")
+		fmt.Println()
+		for _, u := range lc.doubleSlashURLs {
+			fmt.Printf("- `%s`\n", u)
+		}
+		fmt.Println()
+	}
+
+	hasIssues := len(lc.brokenLinks) > 0 || len(lc.warnings) > 0 || len(lc.redirectLinks) > 0 || len(lc.trailingSlashDups) > 0 || len(lc.doubleSlashURLs) > 0
+	if !hasIssues {
+		fmt.Println("## ✅ All links are valid!")
+		fmt.Println()
 	}
 }
