@@ -4,9 +4,31 @@ A fast, concurrent CLI tool for checking HTML links on websites. It validates bo
 
 ## Installation
 
-### Prerequisites
+### Download pre-built binary
 
-- Go 1.19 or higher
+Download the latest binary for your platform from the [Releases page](https://github.com/mkozhukh/link-tracker/releases/latest).
+
+```bash
+# macOS (Apple Silicon)
+curl -Lo link-tracker https://github.com/mkozhukh/link-tracker/releases/latest/download/link-tracker-darwin-arm64
+chmod +x link-tracker
+
+# Linux (x86_64)
+curl -Lo link-tracker https://github.com/mkozhukh/link-tracker/releases/latest/download/link-tracker-linux-amd64
+chmod +x link-tracker
+
+# Linux (ARM64)
+curl -Lo link-tracker https://github.com/mkozhukh/link-tracker/releases/latest/download/link-tracker-linux-arm64
+chmod +x link-tracker
+```
+
+On Windows, download `link-tracker-windows-amd64.exe` or `link-tracker-windows-arm64.exe` from the releases page.
+
+### Install with go install
+
+```bash
+go install github.com/mkozhukh/link-tracker@latest
+```
 
 ### Build from source
 
@@ -14,12 +36,6 @@ A fast, concurrent CLI tool for checking HTML links on websites. It validates bo
 git clone https://github.com/mkozhukh/link-tracker.git
 cd link-tracker
 go build -o link-tracker .
-```
-
-### Install with go install
-
-```bash
-go install github.com/mkozhukh/link-tracker@latest
 ```
 
 ## Usage
